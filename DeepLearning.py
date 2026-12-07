@@ -246,25 +246,22 @@ def _make_estimator_class():
                 features = tf.keras.layers.Dense(self.units, activation="relu")(features)
             elif self.layer_type == "cnn":
                 mask = tf.keras.layers.Lambda(
-                    lambda tokens: tf.expand_dims(tf.not_equal(tokens, 0), axis=-1)
+                    lambda tokens: tf.cast(
+                        tf.expand_dims(tf.not_equal(tokens, 0), axis=-1),
+                        tf.float32,
+                    )
                 )(inputs)
                 embedded = tf.keras.layers.Embedding(
                     input_dim=VOCAB_SIZE, output_dim=16, mask_zero=False
                 )(inputs)
-                embedded = tf.keras.layers.Lambda(
-                    lambda values: values[0] * tf.cast(values[1], values[0].dtype)
-                )([embedded, mask])
+                embedded = tf.keras.layers.Multiply()([embedded, mask])
                 features = tf.keras.layers.Conv1D(
                     filters=self.units,
                     kernel_size=5,
                     padding="same",
                     activation="relu",
                 )(embedded)
-                features = tf.keras.layers.Lambda(
-                    lambda values: tf.where(
-                        values[1], values[0], tf.zeros_like(values[0])
-                    )
-                )([features, mask])
+                features = tf.keras.layers.Multiply()([features, mask])
                 features = tf.keras.layers.GlobalMaxPooling1D()(features)
             else:
                 raise ValueError(f"Unsupported layer type: {self.layer_type}")
