@@ -40,12 +40,16 @@ The full run creates these files in `results/`:
 - `architecture_comparison.csv`: all combinations of dense/CNN layer type,
   64/128 units, and 0.001/0.0003 learning rate, scored by stratified CV.
 - `validation_metrics.csv`: held-out S60 accuracy, macro-F1, loss, and a
-  majority-class accuracy baseline.
+  majority-class accuracy baseline, plus the number of epochs run and best
+  validation-loss epoch after early stopping.
 - `s60_vs_s40.csv`: stratified cross-validation results on both subsets using
   hyperparameters selected on S60.
 
 Grid search selects by macro-F1; accuracy is also reported. Use both metrics
-in the report because class counts are not identical.
+in the report because class counts are not identical. Early stopping monitors
+validation loss, uses a patience of three epochs, and restores the best weights.
+Grid-search and cross-validation fits reserve a stratified 10% of each training
+fold for early stopping; outer validation/test folds are not used for this.
 
 ## Interpreting the comparison
 

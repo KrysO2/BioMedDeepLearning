@@ -202,6 +202,7 @@ def _make_estimator_class():
     try:
         import tensorflow as tf
         from sklearn.base import BaseEstimator, ClassifierMixin
+        from sklearn.model_selection import train_test_split
         from sklearn.preprocessing import LabelEncoder
     except ImportError as error:
         raise RuntimeError(
@@ -280,18 +281,33 @@ def _make_estimator_class():
             encoded_y = self.label_encoder_.transform(y)
             self.classes_ = self.label_encoder_.classes_
             self.model_ = self._build_model(x.shape[1], len(self.classes_))
+            fit_x = x
+            fit_y = encoded_y
+            if validation_data is None:
+                fit_x, validation_x, fit_y, validation_y = train_test_split(
+                    x,
+                    encoded_y,
+                    test_size=0.1,
+                    random_state=self.random_state,
+                    stratify=encoded_y,
+                )
+            else:
+                validation_x, validation_y = validation_data
+                validation_y = self.label_encoder_.transform(validation_y)
             fit_options = {
                 "epochs": self.epochs,
                 "batch_size": self.batch_size,
                 "verbose": 0,
+                "validation_data": (validation_x, validation_y),
+                "callbacks": [
+                    tf.keras.callbacks.EarlyStopping(
+                        monitor="val_loss",
+                        patience=3,
+                        restore_best_weights=True,
+                    )
+                ],
             }
-            if validation_data is not None:
-                validation_x, validation_y = validation_data
-                fit_options["validation_data"] = (
-                    validation_x,
-                    self.label_encoder_.transform(validation_y),
-                )
-            self.history_ = self.model_.fit(x, encoded_y, **fit_options)
+            self.history_ = self.model_.fit(fit_x, fit_y, **fit_options)
             return self
 
         def predict_proba(self, x):
@@ -400,6 +416,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         y_validation, best_estimator.predict(x_validation), average="macro"
     )
     majority_baseline_accuracy = max(Counter(y_train).values()) / len(y_train)
+    epochs_ran = len(best_estimator.history_.history["loss"])
+    best_epoch = int(np.argmin(best_estimator.history_.history["val_loss"])) + 1
     validation_metrics_path = results_dir / "validation_metrics.csv"
     with validation_metrics_path.open(
         "w", newline="", encoding="utf-8"
@@ -415,6 +433,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "best_layer_type",
                 "best_units",
                 "best_learning_rate",
+                "epochs_ran",
+                "best_epoch",
             ),
         )
         writer.writeheader()
@@ -428,6 +448,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "best_layer_type": search.best_params_["layer_type"],
                 "best_units": search.best_params_["units"],
                 "best_learning_rate": search.best_params_["learning_rate"],
+                "epochs_ran": epochs_ran,
+                "best_epoch": best_epoch,
             }
         )
     _write_history_plot(
@@ -538,6 +560,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             f"+/- {row['std_cv_macro_f1']:.3f}"
         )
     print(f"\nBest parameters: {search.best_params_}")
+    print(f"Early stopping: ran {epochs_ran} epochs; best epoch was {best_epoch}")
     print(
         f"Validation accuracy: {validation_accuracy:.3f}; "
         f"macro-F1: {validation_macro_f1:.3f}; "
