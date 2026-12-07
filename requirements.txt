@@ -1,4 +1,4 @@
-numpy
-scikit-learn
-matplotlib
-tensorflow
+numpy>=1.26,<3
+scikit-learn>=1.4,<2
+matplotlib>=3.8,<4
+tensorflow>=2.16,<3

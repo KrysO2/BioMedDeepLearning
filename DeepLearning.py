@@ -209,6 +209,14 @@ def _make_estimator_class():
             "deep-learning VM, or run with --prepare-only to create the dataset."
         ) from error
 
+    gpu_devices = tf.config.list_physical_devices("GPU")
+    print(f"TensorFlow {tf.__version__}; visible GPUs: {len(gpu_devices)}")
+    if not gpu_devices:
+        print(
+            "TensorFlow will train on CPU. For GPU training, install a "
+            "TensorFlow/CUDA/cuDNN combination supported by this server."
+        )
+
     class SequenceClassifier(ClassifierMixin, BaseEstimator):
         def __init__(
             self,
@@ -230,19 +238,33 @@ def _make_estimator_class():
             tf.keras.backend.clear_session()
             tf.keras.utils.set_random_seed(self.random_state)
             inputs = tf.keras.Input(shape=(sequence_length,), dtype="int32")
-            embedded = tf.keras.layers.Embedding(
-                input_dim=VOCAB_SIZE, output_dim=16, mask_zero=True
-            )(inputs)
             if self.layer_type == "dense":
-                features = tf.keras.layers.Flatten()(embedded)
+                embedded = tf.keras.layers.Embedding(
+                    input_dim=VOCAB_SIZE, output_dim=16, mask_zero=True
+                )(inputs)
+                features = tf.keras.layers.GlobalAveragePooling1D()(embedded)
                 features = tf.keras.layers.Dense(self.units, activation="relu")(features)
             elif self.layer_type == "cnn":
+                mask = tf.keras.layers.Lambda(
+                    lambda tokens: tf.expand_dims(tf.not_equal(tokens, 0), axis=-1)
+                )(inputs)
+                embedded = tf.keras.layers.Embedding(
+                    input_dim=VOCAB_SIZE, output_dim=16, mask_zero=False
+                )(inputs)
+                embedded = tf.keras.layers.Lambda(
+                    lambda values: values[0] * tf.cast(values[1], values[0].dtype)
+                )([embedded, mask])
                 features = tf.keras.layers.Conv1D(
                     filters=self.units,
                     kernel_size=5,
                     padding="same",
                     activation="relu",
                 )(embedded)
+                features = tf.keras.layers.Lambda(
+                    lambda values: tf.where(
+                        values[1], values[0], tf.zeros_like(values[0])
+                    )
+                )([features, mask])
                 features = tf.keras.layers.GlobalMaxPooling1D()(features)
             else:
                 raise ValueError(f"Unsupported layer type: {self.layer_type}")
@@ -327,11 +349,11 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
     search = GridSearchCV(
         estimator,
         parameter_grid,
-        scoring="accuracy",
+        scoring={"accuracy": "accuracy", "macro_f1": "f1_macro"},
         cv=cv,
         n_jobs=1,
         return_train_score=True,
-        refit=True,
+        refit="macro_f1",
         error_score="raise",
     )
     search.fit(x_train, y_train)
@@ -344,12 +366,16 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "layer_type": params["layer_type"],
                 "units": params["units"],
                 "learning_rate": params["learning_rate"],
-                "mean_train_accuracy": search.cv_results_["mean_train_score"][index],
-                "mean_cv_accuracy": search.cv_results_["mean_test_score"][index],
-                "std_cv_accuracy": search.cv_results_["std_test_score"][index],
+                "mean_train_accuracy": search.cv_results_[
+                    "mean_train_accuracy"
+                ][index],
+                "mean_cv_accuracy": search.cv_results_["mean_test_accuracy"][index],
+                "std_cv_accuracy": search.cv_results_["std_test_accuracy"][index],
+                "mean_cv_macro_f1": search.cv_results_["mean_test_macro_f1"][index],
+                "std_cv_macro_f1": search.cv_results_["std_test_macro_f1"][index],
             }
         )
-    architecture_rows.sort(key=lambda row: row["mean_cv_accuracy"], reverse=True)
+    architecture_rows.sort(key=lambda row: row["mean_cv_macro_f1"], reverse=True)
     architecture_path = results_dir / "architecture_comparison.csv"
     with architecture_path.open("w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=architecture_rows[0].keys())
@@ -371,6 +397,42 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         best_estimator.label_encoder_.transform(y_validation),
         verbose=0,
     )
+    from sklearn.metrics import f1_score
+
+    validation_macro_f1 = f1_score(
+        y_validation, best_estimator.predict(x_validation), average="macro"
+    )
+    majority_baseline_accuracy = max(Counter(y_train).values()) / len(y_train)
+    validation_metrics_path = results_dir / "validation_metrics.csv"
+    with validation_metrics_path.open(
+        "w", newline="", encoding="utf-8"
+    ) as destination:
+        writer = csv.DictWriter(
+            destination,
+            fieldnames=(
+                "samples",
+                "accuracy",
+                "macro_f1",
+                "majority_baseline_accuracy",
+                "loss",
+                "best_layer_type",
+                "best_units",
+                "best_learning_rate",
+            ),
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "samples": len(y_validation),
+                "accuracy": validation_accuracy,
+                "macro_f1": validation_macro_f1,
+                "majority_baseline_accuracy": majority_baseline_accuracy,
+                "loss": loss,
+                "best_layer_type": search.best_params_["layer_type"],
+                "best_units": search.best_params_["units"],
+                "best_learning_rate": search.best_params_["learning_rate"],
+            }
+        )
     _write_history_plot(
         best_estimator.history_,
         results_dir / "training_history_s60.png",
@@ -399,6 +461,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                     "samples": 0,
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
+                    "cross_validation_macro_f1_mean": "",
+                    "cross_validation_macro_f1_std": "",
                     "status": "No sequences for selected superfamilies",
                 }
             )
@@ -411,6 +475,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                     "samples": len(subset_records),
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
+                    "cross_validation_macro_f1_mean": "",
+                    "cross_validation_macro_f1_std": "",
                     "status": (
                         f"CV requires at least {args.cv} examples in each of "
                         "the five selected superfamilies"
@@ -434,16 +500,26 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             cv=StratifiedKFold(
                 n_splits=args.cv, shuffle=True, random_state=args.random_state
             ),
-            scoring="accuracy",
+            scoring={"accuracy": "accuracy", "macro_f1": "f1_macro"},
             n_jobs=1,
             error_score="raise",
-        )["test_score"]
+        )
         evaluation_rows.append(
             {
                 "subset": subset_name,
                 "samples": len(subset_records),
-                "cross_validation_accuracy_mean": float(np.mean(scores)),
-                "cross_validation_accuracy_std": float(np.std(scores)),
+                "cross_validation_accuracy_mean": float(
+                    np.mean(scores["test_accuracy"])
+                ),
+                "cross_validation_accuracy_std": float(
+                    np.std(scores["test_accuracy"])
+                ),
+                "cross_validation_macro_f1_mean": float(
+                    np.mean(scores["test_macro_f1"])
+                ),
+                "cross_validation_macro_f1_std": float(
+                    np.std(scores["test_macro_f1"])
+                ),
                 "status": "Evaluated with S60-selected hyperparameters",
             }
         )
@@ -459,12 +535,16 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         print(
             f"  {row['layer_type']:>5} | units={row['units']:>3} | "
             f"lr={row['learning_rate']:<7} | "
-            f"train={row['mean_train_accuracy']:.3f} | "
-            f"CV={row['mean_cv_accuracy']:.3f} +/- {row['std_cv_accuracy']:.3f}"
+            f"train acc={row['mean_train_accuracy']:.3f} | "
+            f"CV acc={row['mean_cv_accuracy']:.3f} | "
+            f"CV macro-F1={row['mean_cv_macro_f1']:.3f} "
+            f"+/- {row['std_cv_macro_f1']:.3f}"
         )
     print(f"\nBest parameters: {search.best_params_}")
     print(
         f"Validation accuracy: {validation_accuracy:.3f}; "
+        f"macro-F1: {validation_macro_f1:.3f}; "
+        f"majority-class baseline accuracy: {majority_baseline_accuracy:.3f}; "
         f"validation loss: {loss:.3f}"
     )
     print(
@@ -472,10 +552,11 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         f"{truncated60}/{len(s60_records)}"
     )
     print(f"S60/S40 comparison: {comparison_path}")
+    print(f"Held-out validation metrics: {validation_metrics_path}")
     print(
         "Interpret the S60/S40 comparison cautiously: the same S60-selected "
-        "hyperparameters are used, and random stratified folds do not guarantee "
-        "that homologous sequences stay in the same fold."
+        "hyperparameters are used; sample counts differ, and random stratified "
+        "folds do not guarantee that homologous sequences stay in the same fold."
     )
 
 
