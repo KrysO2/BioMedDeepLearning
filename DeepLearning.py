@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Predict CATH superfamilies from domain sequences.
+
+The default run prepares the top-five S60 dataset, tunes and evaluates a
+sequence model, and compares its results with the corresponding S40 subset.
+Use --prepare-only to create the requested CSV without importing TensorFlow.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import shutil
+import tarfile
+from collections import Counter
+from pathlib import Path, PurePosixPath
+
+import numpy as np
+
+
+AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWYBXZJUO"
+TOKEN_TO_ID = {amino_acid: index + 2 for index, amino_acid in enumerate(AMINO_ACIDS)}
+VOCAB_SIZE = len(TOKEN_TO_ID) + 2
+REQUIRED_FILES = (
+    "domain_classification.txt",
+    "superfamily_names.txt",
+    "seqs_S60.fa",
+    "seqs_nonredundant_S40.fa",
+)
+
+
+def _extract_archive(archive_path: Path, destination: Path) -> None:
+    """Extract regular files from the supplied archive without allowing path escapes."""
+    destination.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "r:xz") as archive:
+        for member in archive.getmembers():
+            relative_path = PurePosixPath(member.name)
+            if relative_path.is_absolute() or ".." in relative_path.parts:
+                raise ValueError(f"Unsafe path in archive: {member.name}")
+            target = destination.joinpath(*relative_path.parts)
+            if not target.resolve().is_relative_to(destination.resolve()):
+                raise ValueError(f"Unsafe path in archive: {member.name}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(member)
+                if source is None:
+                    raise OSError(f"Could not read archive member: {member.name}")
+                with source, target.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+            else:
+                raise ValueError(f"Unsupported archive entry: {member.name}")
+
+
+def _resolve_data_dir(data_dir: Path, script_dir: Path) -> Path:
+    if all((data_dir / filename).is_file() for filename in REQUIRED_FILES):
+        return data_dir
+
+    archive_path = script_dir / "cath.tar.xz"
+    if not archive_path.is_file():
+        missing = [name for name in REQUIRED_FILES if not (data_dir / name).is_file()]
+        raise FileNotFoundError(
+            f"Missing dataset files in {data_dir}: {', '.join(missing)}. "
+            "Extract cath.tar.xz beside this script or pass --data-dir."
+        )
+
+    _extract_archive(archive_path, script_dir)
+    extracted_dir = script_dir / "proteins"
+    missing = [name for name in REQUIRED_FILES if not (extracted_dir / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Archive extraction did not provide the required files: {', '.join(missing)}"
+        )
+    return extracted_dir
+
+
+def _read_classifications(path: Path) -> dict[str, str]:
+    domain_to_superfamily = {}
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            columns = line.split()
+            if len(columns) < 5:
+                continue
+            domain_to_superfamily[columns[0]] = ".".join(columns[1:5])
+    return domain_to_superfamily
+
+
+def _read_superfamily_names(path: Path) -> dict[str, str]:
+    names = {}
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            columns = line.rstrip("\r\n").split("\t", 3)
+            if len(columns) >= 1:
+                name = columns[3].strip() if len(columns) == 4 else ""
+                names[columns[0]] = name
+    return names
+
+
+def _fasta_records(path: Path):
+    header = None
+    sequence_parts = []
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(sequence_parts).upper()
+                header = line[1:]
+                sequence_parts = []
+            else:
+                sequence_parts.append(line)
+    if header is not None:
+        yield header, "".join(sequence_parts).upper()
+
+
+def _domain_id(header: str) -> str:
+    parts = header.split("|")
+    if len(parts) < 3:
+        raise ValueError(f"Unexpected FASTA header: >{header}")
+    return parts[2].split("/", 1)[0]
+
+
+def _load_sequences(path: Path, domain_to_superfamily: dict[str, str]):
+    records = []
+    for header, sequence in _fasta_records(path):
+        superfamily = domain_to_superfamily.get(_domain_id(header))
+        if superfamily:
+            records.append((sequence, superfamily))
+    return records
+
+
+def _display_name(superfamily: str, names: dict[str, str]) -> str:
+    description = names.get(superfamily, "").strip()
+    return f"{superfamily} - {description}" if description else superfamily
+
+
+def _select_top_superfamilies(records, names):
+    counts = Counter(superfamily for _, superfamily in records)
+    eligible = [(label, count) for label, count in counts.items() if count < 1000]
+    eligible.sort(key=lambda item: (-item[1], item[0]))
+    selected = eligible[:5]
+    if len(selected) != 5:
+        raise ValueError(
+            f"Only {len(selected)} S60 superfamilies have fewer than 1,000 members; "
+            "five are required."
+        )
+    return {
+        label: _display_name(label, names)
+        for label, _ in selected
+    }, selected
+
+
+def _write_dataset(path: Path, records, selected_names: dict[str, str]) -> None:
+    selected = set(selected_names)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.writer(destination)
+        writer.writerow(("sequence", "superfamily"))
+        for sequence, superfamily in records:
+            if superfamily in selected:
+                writer.writerow((sequence, selected_names[superfamily]))
+
+
+def _encode_sequences(records, labels, max_length: int):
+    x = np.zeros((len(records), max_length), dtype=np.int32)
+    y = np.asarray(labels)
+    truncated = 0
+    for index, sequence in enumerate(records):
+        if len(sequence) > max_length:
+            truncated += 1
+        encoded = [TOKEN_TO_ID.get(residue, 1) for residue in sequence[:max_length]]
+        x[index, :len(encoded)] = encoded
+    return x, y, truncated
+
+
+def _write_history_plot(history, output_path: Path, title: str) -> None:
+    import matplotlib.pyplot as plt
+
+    epochs = range(1, len(history.history["loss"]) + 1)
+    figure, axes = plt.subplots(1, 2, figsize=(11, 4))
+    axes[0].plot(epochs, history.history["accuracy"], label="Training")
+    axes[0].plot(epochs, history.history["val_accuracy"], label="Validation")
+    axes[0].set(title="Accuracy", xlabel="Epoch", ylabel="Accuracy")
+    axes[1].plot(epochs, history.history["loss"], label="Training")
+    axes[1].plot(epochs, history.history["val_loss"], label="Validation")
+    axes[1].set(title="Loss", xlabel="Epoch", ylabel="Loss")
+    for axis in axes:
+        axis.legend()
+        axis.grid(True, alpha=0.25)
+    figure.suptitle(title)
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+
+
+def _make_estimator_class():
+    try:
+        import tensorflow as tf
+        from sklearn.base import BaseEstimator, ClassifierMixin
+        from sklearn.preprocessing import LabelEncoder
+    except ImportError as error:
+        raise RuntimeError(
+            "Training requires TensorFlow and scikit-learn. Install them on the "
+            "deep-learning VM, or run with --prepare-only to create the dataset."
+        ) from error
+
+    class SequenceClassifier(ClassifierMixin, BaseEstimator):
+        def __init__(
+            self,
+            layer_type="dense",
+            units=64,
+            learning_rate=0.001,
+            epochs=15,
+            batch_size=32,
+            random_state=42,
+        ):
+            self.layer_type = layer_type
+            self.units = units
+            self.learning_rate = learning_rate
+            self.epochs = epochs
+            self.batch_size = batch_size
+            self.random_state = random_state
+
+        def _build_model(self, sequence_length, class_count):
+            tf.keras.backend.clear_session()
+            tf.keras.utils.set_random_seed(self.random_state)
+            inputs = tf.keras.Input(shape=(sequence_length,), dtype="int32")
+            embedded = tf.keras.layers.Embedding(
+                input_dim=VOCAB_SIZE, output_dim=16, mask_zero=True
+            )(inputs)
+            if self.layer_type == "dense":
+                features = tf.keras.layers.Flatten()(embedded)
+                features = tf.keras.layers.Dense(self.units, activation="relu")(features)
+            elif self.layer_type == "cnn":
+                features = tf.keras.layers.Conv1D(
+                    filters=self.units,
+                    kernel_size=5,
+                    padding="same",
+                    activation="relu",
+                )(embedded)
+                features = tf.keras.layers.GlobalMaxPooling1D()(features)
+            else:
+                raise ValueError(f"Unsupported layer type: {self.layer_type}")
+            features = tf.keras.layers.Dropout(0.3)(features)
+            outputs = tf.keras.layers.Dense(class_count, activation="softmax")(features)
+            model = tf.keras.Model(inputs=inputs, outputs=outputs)
+            model.compile(
+                optimizer=tf.keras.optimizers.Adam(learning_rate=self.learning_rate),
+                loss="sparse_categorical_crossentropy",
+                metrics=["accuracy"],
+            )
+            return model
+
+        def fit(self, x, y, validation_data=None):
+            self.label_encoder_ = LabelEncoder().fit(y)
+            encoded_y = self.label_encoder_.transform(y)
+            self.classes_ = self.label_encoder_.classes_
+            self.model_ = self._build_model(x.shape[1], len(self.classes_))
+            fit_options = {
+                "epochs": self.epochs,
+                "batch_size": self.batch_size,
+                "verbose": 0,
+            }
+            if validation_data is not None:
+                validation_x, validation_y = validation_data
+                fit_options["validation_data"] = (
+                    validation_x,
+                    self.label_encoder_.transform(validation_y),
+                )
+            self.history_ = self.model_.fit(x, encoded_y, **fit_options)
+            return self
+
+        def predict_proba(self, x):
+            return self.model_.predict(x, batch_size=self.batch_size, verbose=0)
+
+        def predict(self, x):
+            encoded_predictions = np.argmax(self.predict_proba(x), axis=1)
+            return self.label_encoder_.inverse_transform(encoded_predictions)
+
+    return SequenceClassifier
+
+
+def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_selection):
+    from sklearn.model_selection import (
+        GridSearchCV,
+        StratifiedKFold,
+        cross_validate,
+        train_test_split,
+    )
+
+    SequenceClassifier = _make_estimator_class()
+    selected_ids = [label for label, _ in s60_selection]
+    s60_records = [(seq, label) for seq, label in records if label in selected_ids]
+    if any(count < args.cv for _, count in s60_selection):
+        raise ValueError(
+            "At least one selected superfamily has fewer samples than the "
+            "requested number of cross-validation folds."
+        )
+
+    sequence_length = args.max_length
+    x60, y60, truncated60 = _encode_sequences(
+        [seq for seq, _ in s60_records],
+        [label for _, label in s60_records],
+        sequence_length,
+    )
+    x_train, x_validation, y_train, y_validation = train_test_split(
+        x60,
+        y60,
+        test_size=args.validation_fraction,
+        random_state=args.random_state,
+        stratify=y60,
+    )
+    cv = StratifiedKFold(
+        n_splits=args.cv, shuffle=True, random_state=args.random_state
+    )
+    estimator = SequenceClassifier(epochs=args.epochs, random_state=args.random_state)
+    parameter_grid = {
+        "layer_type": ["dense", "cnn"],
+        "units": [64, 128],
+        "learning_rate": [0.001, 0.0003],
+    }
+    search = GridSearchCV(
+        estimator,
+        parameter_grid,
+        scoring="accuracy",
+        cv=cv,
+        n_jobs=1,
+        return_train_score=True,
+        refit=True,
+        error_score="raise",
+    )
+    search.fit(x_train, y_train)
+
+    results_dir.mkdir(parents=True, exist_ok=True)
+    architecture_rows = []
+    for index, params in enumerate(search.cv_results_["params"]):
+        architecture_rows.append(
+            {
+                "layer_type": params["layer_type"],
+                "units": params["units"],
+                "learning_rate": params["learning_rate"],
+                "mean_train_accuracy": search.cv_results_["mean_train_score"][index],
+                "mean_cv_accuracy": search.cv_results_["mean_test_score"][index],
+                "std_cv_accuracy": search.cv_results_["std_test_score"][index],
+            }
+        )
+    architecture_rows.sort(key=lambda row: row["mean_cv_accuracy"], reverse=True)
+    architecture_path = results_dir / "architecture_comparison.csv"
+    with architecture_path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.DictWriter(destination, fieldnames=architecture_rows[0].keys())
+        writer.writeheader()
+        writer.writerows(architecture_rows)
+
+    best_estimator = SequenceClassifier(
+        **search.best_params__,
+        epochs=args.epochs,
+        random_state=args.random_state,
+    )
+    best_estimator.fit(
+        x_train,
+        y_train,
+        validation_data=(x_validation, y_validation),
+    )
+    loss, validation_accuracy = best_estimator.model_.evaluate(
+        x_validation,
+        best_estimator.label_encoder_.transform(y_validation),
+        verbose=0,
+    )
+    _write_history_plot(
+        best_estimator.history_,
+        results_dir / "training_history_s60.png",
+        "S60: training and validation performance",
+    )
+
+    evaluation_rows = []
+    for subset_name, subset_records in (
+        ("S60", s60_records),
+        (
+            "S40",
+            [
+                (sequence, label)
+                for sequence, label in _load_sequences(
+                    data_dir / "seqs_nonredundant_S40.fa",
+                    _read_classifications(data_dir / "domain_classification.txt"),
+                )
+                if label in selected_ids
+            ],
+        ),
+    ):
+        if not subset_records:
+            evaluation_rows.append(
+                {
+                    "subset": subset_name,
+                    "samples": 0,
+                    "cross_validation_accuracy_mean": "",
+                    "cross_validation_accuracy_std": "",
+                    "status": "No sequences for selected superfamilies",
+                }
+            )
+            continue
+        subset_counts = Counter(label for _, label in subset_records)
+        if len(subset_counts) != 5 or min(subset_counts.values()) < args.cv:
+            evaluation_rows.append(
+                {
+                    "subset": subset_name,
+                    "samples": len(subset_records),
+                    "cross_validation_accuracy_mean": "",
+                    "cross_validation_accuracy_std": "",
+                    "status": (
+                        f"CV requires at least {args.cv} examples in each of "
+                        "the five selected superfamilies"
+                    ),
+                }
+            )
+            continue
+        subset_x, subset_y, _ = _encode_sequences(
+            [sequence for sequence, _ in subset_records],
+            [label for _, label in subset_records],
+            sequence_length,
+        )
+        scores = cross_validate(
+            SequenceClassifier(
+                **search.best_params__,
+                epochs=args.epochs,
+                random_state=args.random_state,
+            ),
+            subset_x,
+            subset_y,
+            cv=StratifiedKFold(
+                n_splits=args.cv, shuffle=True, random_state=args.random_state
+            ),
+            scoring="accuracy",
+            n_jobs=1,
+            error_score="raise",
+        )["test_score"]
+        evaluation_rows.append(
+            {
+                "subset": subset_name,
+                "samples": len(subset_records),
+                "cross_validation_accuracy_mean": float(np.mean(scores)),
+                "cross_validation_accuracy_std": float(np.std(scores)),
+                "status": "Evaluated with S60-selected hyperparameters",
+            }
+        )
+
+    comparison_path = results_dir / "s60_vs_s40.csv"
+    with comparison_path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.DictWriter(destination, fieldnames=evaluation_rows[0].keys())
+        writer.writeheader()
+        writer.writerows(evaluation_rows)
+
+    print("\nGrid-search architecture comparison (highest CV accuracy first):")
+    for row in architecture_rows:
+        print(
+            f"  {row['layer_type']:>5} | units={row['units']:>3} | "
+            f"lr={row['learning_rate']:<7} | "
+            f"train={row['mean_train_accuracy']:.3f} | "
+            f"CV={row['mean_cv_accuracy']:.3f} +/- {row['std_cv_accuracy']:.3f}"
+        )
+    print(f"\nBest parameters: {search.best_params_}")
+    print(
+        f"Validation accuracy: {validation_accuracy:.3f}; "
+        f"validation loss: {loss:.3f}"
+    )
+    print(
+        f"Truncated sequences at {sequence_length} residues: "
+        f"{truncated60}/{len(s60_records)}"
+    )
+    print(f"S60/S40 comparison: {comparison_path}")
+    print(
+        "Interpret the S60/S40 comparison cautiously: the same S60-selected "
+        "hyperparameters are used, and random stratified folds do not guarantee "
+        "that homologous sequences stay in the same fold."
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent / "proteins",
+        help="Directory containing the extracted CATH protein files.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent / "results",
+        help="Directory for datasets, plots, and evaluation tables.",
+    )
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        default=512,
+        help="Maximum sequence length; longer sequences are truncated.",
+    )
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--cv", type=int, default=3, help="Stratified CV folds.")
+    parser.add_argument("--validation-fraction", type=float, default=0.2)
+    parser.add_argument("--random-state", type=int, default=42)
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Write the requested S60 CSV without training or importing TensorFlow.",
+    )
+    args = parser.parse_args()
+    if args.max_length < 1:
+        parser.error("--max-length must be positive")
+    if args.epochs < 1:
+        parser.error("--epochs must be positive")
+    if args.cv < 2:
+        parser.error("--cv must be at least 2")
+    if not 0 < args.validation_fraction < 1:
+        parser.error("--validation-fraction must be between 0 and 1")
+
+    data_dir = _resolve_data_dir(args.data_dir, Path(__file__).resolve().parent)
+    domain_to_superfamily = _read_classifications(
+        data_dir / "domain_classification.txt"
+    )
+    names = _read_superfamily_names(data_dir / "superfamily_names.txt")
+    s60_records = _load_sequences(data_dir / "seqs_S60.fa", domain_to_superfamily)
+    display_names, selection = _select_top_superfamilies(s60_records, names)
+
+    dataset_path = args.output_dir / "cath_s60_top5.csv"
+    _write_dataset(dataset_path, s60_records, display_names)
+    print("Selected S60 superfamilies (members in S60):")
+    for superfamily, count in selection:
+        print(f"  {display_names[superfamily]}: {count}")
+    print(f"Dataset written to {dataset_path}")
+
+    if not args.prepare_only:
+        _train_and_evaluate(
+            args, data_dir, args.output_dir, s60_records, selection
+        )
+
+
+if __name__ == "__main__":
+    main()
