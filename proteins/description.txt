@@ -1,0 +1,44 @@
+Protein domain sequences and their classification from CATH (release 4.3.0).
+
+Superfamily is assigned based on structural similarity (>= 60%) and proteins
+sharing it are thought to have a common ancestor (are homologous).
+
+Two subsets of domains are provided that use a different sequence identity
+cut-offs: >=60% and >=40%. The latter is also non-redundant.
+
+
+FORMAT DESCRIPTION
+------------------
+
+Domain IDs are 7 characters long: PDB code (1-4) + chain (5) + domain (6-7)
+
+For each domain in the list, a "C.A.T.H.S.O.L.I.D" classification is provided.
+Specific columns are:
+- CATH domain name (seven characters)
+- C - class number
+- A - architecture number
+- T - topology number
+- H - homologous superfamily number
+- S - sequence family (35% seq. identity) cluster number
+- O - orthogous family (60% seq. identity) cluster number
+- L - "like" sequence family (95% seq. identity) cluster number
+- I - identical (100% seq. identity) cluster number
+- D - domain (S100 sequence count) number
+- domain length
+- structure resolution (Angstroms)
+
+Comment lines start with a '#' character.
+
+
+SOURCES
+-------
+
+CATH - names at superfamily level
+ftp://orengoftp.biochem.ucl.ac.uk/cath/releases/latest-release/cath-classification-data/cath-superfamily-list.txt
+
+CATH - domain classification
+ftp://orengoftp.biochem.ucl.ac.uk/cath/releases/latest-release/cath-classification-data/cath-domain-list.txt
+
+CATH - domain sequences
+ftp://orengoftp.biochem.ucl.ac.uk/cath/releases/latest-release/sequence-data/cath-domain-seqs-S60.fa
+ftp://orengoftp.biochem.ucl.ac.uk/cath/releases/latest-release/non-redundant-data-sets/cath-dataset-nonredundant-S40.fa
