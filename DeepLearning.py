@@ -374,7 +374,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         {
             "layer_type": ["cnn", "cnn_deep"],
             "units": [128, 256],
-            "learning_rate": [0.001, 0.003],
+            "learning_rate": [0.001, 0.0015],
             "dropout_rate": [0.3, 0.5],
         },
     ]

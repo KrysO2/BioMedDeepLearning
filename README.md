@@ -38,7 +38,7 @@ The full run creates these files in `results/`:
 - `training_history_s60.png`: training and validation accuracy and loss by
   epoch for the selected model.
 - `architecture_comparison.csv`: stratified-CV results for a dense baseline
-  and shallow/deep CNNs, including 128/256 units, 0.001/0.003 learning rates,
+  and shallow/deep CNNs, including 128/256 units, 0.001/0.0015 learning rates,
   and 0.3/0.5 dropout rates for CNN variants.
 - `validation_metrics.csv`: held-out S60 accuracy, macro-F1, loss, and a
   majority-class accuracy baseline, plus the number of epochs run and best
