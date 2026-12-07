@@ -224,6 +224,7 @@ def _make_estimator_class():
             layer_type="dense",
             units=64,
             learning_rate=0.001,
+            dropout_rate=0.3,
             epochs=15,
             batch_size=32,
             random_state=42,
@@ -231,6 +232,7 @@ def _make_estimator_class():
             self.layer_type = layer_type
             self.units = units
             self.learning_rate = learning_rate
+            self.dropout_rate = dropout_rate
             self.epochs = epochs
             self.batch_size = batch_size
             self.random_state = random_state
@@ -245,7 +247,7 @@ def _make_estimator_class():
                 )(inputs)
                 features = tf.keras.layers.GlobalAveragePooling1D()(embedded)
                 features = tf.keras.layers.Dense(self.units, activation="relu")(features)
-            elif self.layer_type == "cnn":
+            elif self.layer_type in ("cnn", "cnn_deep"):
                 mask = tf.keras.layers.Lambda(
                     lambda tokens: tf.cast(
                         tf.expand_dims(tf.not_equal(tokens, 0), axis=-1),
@@ -263,10 +265,18 @@ def _make_estimator_class():
                     activation="relu",
                 )(embedded)
                 features = tf.keras.layers.Multiply()([features, mask])
+                if self.layer_type == "cnn_deep":
+                    features = tf.keras.layers.Conv1D(
+                        filters=self.units,
+                        kernel_size=3,
+                        padding="same",
+                        activation="relu",
+                    )(features)
+                    features = tf.keras.layers.Multiply()([features, mask])
                 features = tf.keras.layers.GlobalMaxPooling1D()(features)
             else:
                 raise ValueError(f"Unsupported layer type: {self.layer_type}")
-            features = tf.keras.layers.Dropout(0.3)(features)
+            features = tf.keras.layers.Dropout(self.dropout_rate)(features)
             outputs = tf.keras.layers.Dense(class_count, activation="softmax")(features)
             model = tf.keras.Model(inputs=inputs, outputs=outputs)
             model.compile(
@@ -302,7 +312,7 @@ def _make_estimator_class():
                 "callbacks": [
                     tf.keras.callbacks.EarlyStopping(
                         monitor="val_loss",
-                        patience=3,
+                        patience=5,
                         restore_best_weights=True,
                     )
                 ],
@@ -354,11 +364,20 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         n_splits=args.cv, shuffle=True, random_state=args.random_state
     )
     estimator = SequenceClassifier(epochs=args.epochs, random_state=args.random_state)
-    parameter_grid = {
-        "layer_type": ["dense", "cnn"],
-        "units": [64, 128],
-        "learning_rate": [0.001, 0.0003],
-    }
+    parameter_grid = [
+        {
+            "layer_type": ["dense"],
+            "units": [128],
+            "learning_rate": [0.001],
+            "dropout_rate": [0.3],
+        },
+        {
+            "layer_type": ["cnn", "cnn_deep"],
+            "units": [128, 256],
+            "learning_rate": [0.001, 0.003],
+            "dropout_rate": [0.3, 0.5],
+        },
+    ]
     search = GridSearchCV(
         estimator,
         parameter_grid,
@@ -379,6 +398,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "layer_type": params["layer_type"],
                 "units": params["units"],
                 "learning_rate": params["learning_rate"],
+                "dropout_rate": params["dropout_rate"],
                 "mean_train_accuracy": search.cv_results_[
                     "mean_train_accuracy"
                 ][index],
@@ -433,6 +453,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "best_layer_type",
                 "best_units",
                 "best_learning_rate",
+                "best_dropout_rate",
                 "epochs_ran",
                 "best_epoch",
             ),
@@ -448,6 +469,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "best_layer_type": search.best_params_["layer_type"],
                 "best_units": search.best_params_["units"],
                 "best_learning_rate": search.best_params_["learning_rate"],
+                "best_dropout_rate": search.best_params_["dropout_rate"],
                 "epochs_ran": epochs_ran,
                 "best_epoch": best_epoch,
             }
@@ -554,6 +576,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         print(
             f"  {row['layer_type']:>5} | units={row['units']:>3} | "
             f"lr={row['learning_rate']:<7} | "
+            f"dropout={row['dropout_rate']:.1f} | "
             f"train acc={row['mean_train_accuracy']:.3f} | "
             f"CV acc={row['mean_cv_accuracy']:.3f} | "
             f"CV macro-F1={row['mean_cv_macro_f1']:.3f} "
@@ -600,7 +623,7 @@ def main():
         default=512,
         help="Maximum sequence length; longer sequences are truncated.",
     )
-    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--cv", type=int, default=3, help="Stratified CV folds.")
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--random-state", type=int, default=42)

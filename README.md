@@ -14,7 +14,7 @@ python DeepLearning.py --epochs 2 --cv 2
 ```
 
 The short command above is a smoke-sized experiment, not final report evidence.
-Use the default `--epochs 15 --cv 3` (or justify chosen values) for the final
+Use the default `--epochs 50 --cv 3` (or justify chosen values) for the final
 analysis. The script prints the TensorFlow version and visible GPU count. If no
 GPU is visible, it continues on CPU; CUDA/cuDNN warnings mean TensorFlow could
 not initialize GPU support and do not by themselves mean CPU training failed.
@@ -37,8 +37,9 @@ The full run creates these files in `results/`:
 - `cath_s60_top5.csv`: prepared sequence/class dataset.
 - `training_history_s60.png`: training and validation accuracy and loss by
   epoch for the selected model.
-- `architecture_comparison.csv`: all combinations of dense/CNN layer type,
-  64/128 units, and 0.001/0.0003 learning rate, scored by stratified CV.
+- `architecture_comparison.csv`: stratified-CV results for a dense baseline
+  and shallow/deep CNNs, including 128/256 units, 0.001/0.003 learning rates,
+  and 0.3/0.5 dropout rates for CNN variants.
 - `validation_metrics.csv`: held-out S60 accuracy, macro-F1, loss, and a
   majority-class accuracy baseline, plus the number of epochs run and best
   validation-loss epoch after early stopping.
@@ -47,7 +48,7 @@ The full run creates these files in `results/`:
 
 Grid search selects by accuracy; macro-F1 is also reported. Use both metrics
 in the report because class counts are not identical. Early stopping monitors
-validation loss, uses a patience of three epochs, and restores the best weights.
+validation loss, uses a patience of five epochs, and restores the best weights.
 Grid-search and cross-validation fits reserve a stratified 10% of each training
 fold for early stopping; outer validation/test folds are not used for this.
 
