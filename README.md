@@ -45,7 +45,7 @@ The full run creates these files in `results/`:
 - `s60_vs_s40.csv`: stratified cross-validation results on both subsets using
   hyperparameters selected on S60.
 
-Grid search selects by macro-F1; accuracy is also reported. Use both metrics
+Grid search selects by accuracy; macro-F1 is also reported. Use both metrics
 in the report because class counts are not identical. Early stopping monitors
 validation loss, uses a patience of three epochs, and restores the best weights.
 Grid-search and cross-validation fits reserve a stratified 10% of each training

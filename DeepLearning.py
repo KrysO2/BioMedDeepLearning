@@ -366,7 +366,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         cv=cv,
         n_jobs=1,
         return_train_score=True,
-        refit="macro_f1",
+        refit="accuracy",
         error_score="raise",
     )
     search.fit(x_train, y_train)
@@ -388,7 +388,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "std_cv_macro_f1": search.cv_results_["std_test_macro_f1"][index],
             }
         )
-    architecture_rows.sort(key=lambda row: row["mean_cv_macro_f1"], reverse=True)
+    architecture_rows.sort(key=lambda row: row["mean_cv_accuracy"], reverse=True)
     architecture_path = results_dir / "architecture_comparison.csv"
     with architecture_path.open("w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=architecture_rows[0].keys())
@@ -549,7 +549,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         writer.writeheader()
         writer.writerows(evaluation_rows)
 
-    print("\nGrid-search architecture comparison (highest CV accuracy first):")
+    print("\nGrid-search architecture comparison (selected by CV accuracy):")
     for row in architecture_rows:
         print(
             f"  {row['layer_type']:>5} | units={row['units']:>3} | "
