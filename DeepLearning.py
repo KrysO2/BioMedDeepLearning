@@ -357,7 +357,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         writer.writerows(architecture_rows)
 
     best_estimator = SequenceClassifier(
-        **search.best_params__,
+        **search.best_params_,
         epochs=args.epochs,
         random_state=args.random_state,
     )
@@ -425,7 +425,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         )
         scores = cross_validate(
             SequenceClassifier(
-                **search.best_params__,
+                **search.best_params_,
                 epochs=args.epochs,
                 random_state=args.random_state,
             ),
