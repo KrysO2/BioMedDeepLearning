@@ -357,7 +357,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
     parameter_grid = {
         "layer_type": ["dense", "cnn"],
         "units": [64, 128],
-        "learning_rate": [0.01, 0.001],
+        "learning_rate": [0.001, 0.0003],
     }
     search = GridSearchCV(
         estimator,
