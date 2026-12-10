@@ -36,29 +36,43 @@ The full run creates these files in `results/`:
 
 - `cath_s60_top5.csv`: prepared sequence/class dataset.
 - `training_history_s60.png`: training and validation accuracy and loss by
-  epoch for the selected model.
-- `architecture_comparison.csv`: stratified-CV results for a dense baseline
-  and shallow/deep CNNs, including 128/256 units, 0.001/0.0015 learning rates,
-  and 0.3/0.5 dropout rates for CNN variants.
-- `validation_metrics.csv`: held-out S60 accuracy, macro-F1, loss, and a
-  majority-class accuracy baseline, plus the number of epochs run and best
-  validation-loss epoch after early stopping.
-- `s60_vs_s40.csv`: stratified cross-validation results on both subsets using
+  epoch for the selected model; the early-stopping validation split is
+  separate from the final test set.
+- `architecture_comparison.csv`: S35-grouped CV results for a regularized
+  dense baseline and smaller shallow CNNs (64/128 filters), at learning rate
+  0.0015, comparing 0.3/0.5 dropout and L2 strengths of 0.0001/0.001.
+- `test_metrics.csv`: final S60 accuracy, macro-F1, loss, majority-class
+  baseline, selected parameters, split sizes, and best epoch. This test split
+  is not used for early stopping or model selection.
+- `test_classification_report.csv` and `test_confusion_matrix.csv`: per-class
+  precision/recall/F1 and test-set confusion counts.
+- `s60_vs_s40.csv`: S35-grouped cross-validation results on both subsets using
   hyperparameters selected on S60.
 
 Grid search selects by accuracy; macro-F1 is also reported. Use both metrics
 in the report because class counts are not identical. Early stopping monitors
 validation loss, uses a patience of five epochs, and restores the best weights.
-Grid-search and cross-validation fits reserve a stratified 10% of each training
-fold for early stopping; outer validation/test folds are not used for this.
+The workflow reserves approximately 20% of S60 sequence-family groups for an
+untouched test set, then holds out approximately 20% of the remaining groups
+for early stopping. Grid-search and cross-validation folds, as well as their
+internal early-stopping splits, are grouped by the CATH S35 (35% identity)
+sequence-family identifier. This reduces leakage from close sequence
+relatives across splits. Because group sizes vary, resulting split fractions
+can differ slightly from their nominal values. The test set is not used for
+early stopping or hyperparameter selection.
+The test and early-stopping fractions can be changed with `--test-fraction`
+and `--validation-fraction`; grouped folds approximate each requested
+fraction. The model search is limited to a dense baseline and smaller
+single-layer CNNs with L2 regularization to test whether reduced capacity and
+weight penalties narrow the previous training/CV gap.
 
 ## Interpreting the comparison
 
 The S40 experiment uses the S60-selected classes and hyperparameters, rather
-than tuning separately on S40. Discuss the sample counts alongside scores:
-differences can reflect data quantity as well as difficulty. The random
-stratified folds do not guarantee that related homologous sequences remain in
-one fold, so CV may overestimate performance on genuinely novel families.
-Report the selected classes, split/CV settings, truncation count, scores, and
-these limitations. A successful CPU run is valid evidence; mention that GPU
-acceleration was unavailable if Apporto reports zero visible GPUs.
+than tuning separately on S40. Discuss sample counts alongside scores:
+differences can reflect data quantity as well as difficulty. S35 grouping
+reduces close-family leakage but does not guarantee that every more distant
+homologue is independent across folds. Report selected classes, split/CV
+settings, truncation count, scores, and these limitations. A successful CPU
+run is valid evidence; mention that GPU acceleration was unavailable if
+Apporto reports zero visible GPUs.

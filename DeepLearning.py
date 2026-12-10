@@ -88,6 +88,21 @@ def _read_classifications(path: Path) -> dict[str, str]:
     return domain_to_superfamily
 
 
+def _read_identity_groups(path: Path) -> dict[str, str]:
+    """Map each domain to its CATH S35 sequence-family group."""
+    domain_to_group = {}
+    with path.open(encoding="utf-8") as source:
+        for line in source:
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            columns = line.split()
+            if len(columns) < 6:
+                continue
+            superfamily = ".".join(columns[1:5])
+            domain_to_group[columns[0]] = f"{superfamily}.S35.{columns[5]}"
+    return domain_to_group
+
+
 def _read_superfamily_names(path: Path) -> dict[str, str]:
     names = {}
     with path.open(encoding="utf-8") as source:
@@ -132,6 +147,45 @@ def _load_sequences(path: Path, domain_to_superfamily: dict[str, str]):
         if superfamily:
             records.append((sequence, superfamily))
     return records
+
+
+def _load_sequences_with_groups(
+    path: Path,
+    domain_to_superfamily: dict[str, str],
+    domain_to_group: dict[str, str],
+):
+    records = []
+    for header, sequence in _fasta_records(path):
+        domain_id = _domain_id(header)
+        superfamily = domain_to_superfamily.get(domain_id)
+        group = domain_to_group.get(domain_id)
+        if superfamily:
+            if not group:
+                raise ValueError(
+                    f"Missing CATH S35 sequence-family group for domain {domain_id}"
+                )
+            records.append((sequence, superfamily, group))
+    return records
+
+
+def _group_holdout_indices(labels, groups, n_splits: int, random_state: int):
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    labels = np.asarray(labels)
+    groups = np.asarray(groups)
+    group_counts = {
+        label: len(set(groups[labels == label]))
+        for label in np.unique(labels)
+    }
+    if not group_counts or min(group_counts.values()) < n_splits:
+        raise ValueError(
+            "Not enough distinct S35 sequence-family groups in each class for "
+            f"a {n_splits}-way grouped split: {group_counts}"
+        )
+    splitter = StratifiedGroupKFold(
+        n_splits=n_splits, shuffle=True, random_state=random_state
+    )
+    return next(splitter.split(np.zeros(len(labels)), labels, groups))
 
 
 def _display_name(superfamily: str, names: dict[str, str]) -> str:
@@ -223,9 +277,10 @@ def _make_estimator_class():
             self,
             layer_type="dense",
             units=64,
-            learning_rate=0.001,
-            dropout_rate=0.3,
-            epochs=15,
+            learning_rate=0.0015,
+            dropout_rate=0.5,
+            l2_strength=0.0001,
+            epochs=50,
             batch_size=32,
             random_state=42,
         ):
@@ -233,6 +288,7 @@ def _make_estimator_class():
             self.units = units
             self.learning_rate = learning_rate
             self.dropout_rate = dropout_rate
+            self.l2_strength = l2_strength
             self.epochs = epochs
             self.batch_size = batch_size
             self.random_state = random_state
@@ -246,8 +302,12 @@ def _make_estimator_class():
                     input_dim=VOCAB_SIZE, output_dim=16, mask_zero=True
                 )(inputs)
                 features = tf.keras.layers.GlobalAveragePooling1D()(embedded)
-                features = tf.keras.layers.Dense(self.units, activation="relu")(features)
-            elif self.layer_type in ("cnn", "cnn_deep"):
+                features = tf.keras.layers.Dense(
+                    self.units,
+                    activation="relu",
+                    kernel_regularizer=tf.keras.regularizers.l2(self.l2_strength),
+                )(features)
+            elif self.layer_type == "cnn":
                 mask = tf.keras.layers.Lambda(
                     lambda tokens: tf.cast(
                         tf.expand_dims(tf.not_equal(tokens, 0), axis=-1),
@@ -263,16 +323,9 @@ def _make_estimator_class():
                     kernel_size=5,
                     padding="same",
                     activation="relu",
+                    kernel_regularizer=tf.keras.regularizers.l2(self.l2_strength),
                 )(embedded)
                 features = tf.keras.layers.Multiply()([features, mask])
-                if self.layer_type == "cnn_deep":
-                    features = tf.keras.layers.Conv1D(
-                        filters=self.units,
-                        kernel_size=3,
-                        padding="same",
-                        activation="relu",
-                    )(features)
-                    features = tf.keras.layers.Multiply()([features, mask])
                 features = tf.keras.layers.GlobalMaxPooling1D()(features)
             else:
                 raise ValueError(f"Unsupported layer type: {self.layer_type}")
@@ -286,7 +339,7 @@ def _make_estimator_class():
             )
             return model
 
-        def fit(self, x, y, validation_data=None):
+        def fit(self, x, y, validation_data=None, fit_groups=None):
             self.label_encoder_ = LabelEncoder().fit(y)
             encoded_y = self.label_encoder_.transform(y)
             self.classes_ = self.label_encoder_.classes_
@@ -294,13 +347,24 @@ def _make_estimator_class():
             fit_x = x
             fit_y = encoded_y
             if validation_data is None:
-                fit_x, validation_x, fit_y, validation_y = train_test_split(
-                    x,
-                    encoded_y,
-                    test_size=0.1,
-                    random_state=self.random_state,
-                    stratify=encoded_y,
-                )
+                if fit_groups is not None:
+                    train_indices, validation_indices = _group_holdout_indices(
+                        encoded_y,
+                        fit_groups,
+                        n_splits=5,
+                        random_state=self.random_state,
+                    )
+                    fit_x, validation_x = x[train_indices], x[validation_indices]
+                    fit_y = encoded_y[train_indices]
+                    validation_y = encoded_y[validation_indices]
+                else:
+                    fit_x, validation_x, fit_y, validation_y = train_test_split(
+                        x,
+                        encoded_y,
+                        test_size=0.1,
+                        random_state=self.random_state,
+                        stratify=encoded_y,
+                    )
             else:
                 validation_x, validation_y = validation_data
                 validation_y = self.label_encoder_.transform(validation_y)
@@ -333,9 +397,8 @@ def _make_estimator_class():
 def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_selection):
     from sklearn.model_selection import (
         GridSearchCV,
-        StratifiedKFold,
+        StratifiedGroupKFold,
         cross_validate,
-        train_test_split,
     )
 
     SequenceClassifier = _make_estimator_class()
@@ -348,34 +411,77 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         )
 
     sequence_length = args.max_length
+    identity_groups = _read_identity_groups(
+        data_dir / "domain_classification.txt"
+    )
+    grouped_s60_records = [
+        (sequence, label, group)
+        for sequence, label, group in _load_sequences_with_groups(
+            data_dir / "seqs_S60.fa",
+            _read_classifications(data_dir / "domain_classification.txt"),
+            identity_groups,
+        )
+        if label in selected_ids
+    ]
     x60, y60, truncated60 = _encode_sequences(
-        [seq for seq, _ in s60_records],
-        [label for _, label in s60_records],
+        [sequence for sequence, _, _ in grouped_s60_records],
+        [label for _, label, _ in grouped_s60_records],
         sequence_length,
     )
-    x_train, x_validation, y_train, y_validation = train_test_split(
-        x60,
+    groups60 = np.asarray([group for _, _, group in grouped_s60_records])
+
+    train_validation_indices, test_indices = _group_holdout_indices(
         y60,
-        test_size=args.validation_fraction,
+        groups60,
+        n_splits=max(2, round(1 / args.test_fraction)),
         random_state=args.random_state,
-        stratify=y60,
     )
-    cv = StratifiedKFold(
+    train_validation_x = x60[train_validation_indices]
+    train_validation_y = y60[train_validation_indices]
+    train_validation_groups = groups60[train_validation_indices]
+    train_indices, validation_indices = _group_holdout_indices(
+        train_validation_y,
+        train_validation_groups,
+        n_splits=max(2, round(1 / args.validation_fraction)),
+        random_state=args.random_state + 1,
+    )
+    x_train = train_validation_x[train_indices]
+    y_train = train_validation_y[train_indices]
+    groups_train = train_validation_groups[train_indices]
+    x_validation = train_validation_x[validation_indices]
+    y_validation = train_validation_y[validation_indices]
+    groups_validation = train_validation_groups[validation_indices]
+    x_test = x60[test_indices]
+    y_test = y60[test_indices]
+    groups_test = groups60[test_indices]
+    if (
+        set(groups_train) & set(groups_validation)
+        or set(groups_train) & set(groups_test)
+        or set(groups_validation) & set(groups_test)
+    ):
+        raise RuntimeError("S35 identity groups overlap between data splits.")
+
+    cv = StratifiedGroupKFold(
         n_splits=args.cv, shuffle=True, random_state=args.random_state
     )
-    estimator = SequenceClassifier(epochs=args.epochs, random_state=args.random_state)
+    estimator = SequenceClassifier(
+        epochs=args.epochs,
+        random_state=args.random_state,
+    )
     parameter_grid = [
         {
             "layer_type": ["dense"],
-            "units": [128],
-            "learning_rate": [0.001],
-            "dropout_rate": [0.3],
+            "units": [64],
+            "learning_rate": [0.0015],
+            "dropout_rate": [0.5],
+            "l2_strength": [0.001],
         },
         {
-            "layer_type": ["cnn", "cnn_deep"],
-            "units": [128, 256],
-            "learning_rate": [0.001, 0.0015],
+            "layer_type": ["cnn"],
+            "units": [64, 128],
+            "learning_rate": [0.0015],
             "dropout_rate": [0.3, 0.5],
+            "l2_strength": [0.0001, 0.001],
         },
     ]
     search = GridSearchCV(
@@ -388,7 +494,12 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         refit="accuracy",
         error_score="raise",
     )
-    search.fit(x_train, y_train)
+    search.fit(
+        x_train,
+        y_train,
+        groups=groups_train,
+        fit_groups=groups_train,
+    )
 
     results_dir.mkdir(parents=True, exist_ok=True)
     architecture_rows = []
@@ -399,6 +510,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "units": params["units"],
                 "learning_rate": params["learning_rate"],
                 "dropout_rate": params["dropout_rate"],
+                "l2_strength": params["l2_strength"],
                 "mean_train_accuracy": search.cv_results_[
                     "mean_train_accuracy"
                 ][index],
@@ -425,55 +537,88 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         y_train,
         validation_data=(x_validation, y_validation),
     )
-    loss, validation_accuracy = best_estimator.model_.evaluate(
-        x_validation,
-        best_estimator.label_encoder_.transform(y_validation),
+    loss, test_accuracy = best_estimator.model_.evaluate(
+        x_test,
+        best_estimator.label_encoder_.transform(y_test),
         verbose=0,
     )
-    from sklearn.metrics import f1_score
+    from sklearn.metrics import classification_report, confusion_matrix, f1_score
 
-    validation_macro_f1 = f1_score(
-        y_validation, best_estimator.predict(x_validation), average="macro"
+    test_predictions = best_estimator.predict(x_test)
+    test_macro_f1 = f1_score(
+        y_test, test_predictions, average="macro"
     )
     majority_baseline_accuracy = max(Counter(y_train).values()) / len(y_train)
     epochs_ran = len(best_estimator.history_.history["loss"])
     best_epoch = int(np.argmin(best_estimator.history_.history["val_loss"])) + 1
-    validation_metrics_path = results_dir / "validation_metrics.csv"
-    with validation_metrics_path.open(
+    test_metrics_path = results_dir / "test_metrics.csv"
+    with test_metrics_path.open(
         "w", newline="", encoding="utf-8"
     ) as destination:
         writer = csv.DictWriter(
             destination,
             fieldnames=(
-                "samples",
-                "accuracy",
-                "macro_f1",
+                "test_samples",
+                "test_accuracy",
+                "test_macro_f1",
                 "majority_baseline_accuracy",
-                "loss",
+                "test_loss",
                 "best_layer_type",
                 "best_units",
                 "best_learning_rate",
                 "best_dropout_rate",
+                "best_l2_strength",
                 "epochs_ran",
                 "best_epoch",
+                "train_samples",
+                "early_stopping_validation_samples",
+                "test_identity_groups",
             ),
         )
         writer.writeheader()
         writer.writerow(
             {
-                "samples": len(y_validation),
-                "accuracy": validation_accuracy,
-                "macro_f1": validation_macro_f1,
+                "test_samples": len(y_test),
+                "test_accuracy": test_accuracy,
+                "test_macro_f1": test_macro_f1,
                 "majority_baseline_accuracy": majority_baseline_accuracy,
-                "loss": loss,
+                "test_loss": loss,
                 "best_layer_type": search.best_params_["layer_type"],
                 "best_units": search.best_params_["units"],
                 "best_learning_rate": search.best_params_["learning_rate"],
                 "best_dropout_rate": search.best_params_["dropout_rate"],
+                "best_l2_strength": search.best_params_["l2_strength"],
                 "epochs_ran": epochs_ran,
                 "best_epoch": best_epoch,
+                "train_samples": len(y_train),
+                "early_stopping_validation_samples": len(y_validation),
+                "test_identity_groups": len(set(groups_test)),
             }
         )
+    class_report_path = results_dir / "test_classification_report.csv"
+    class_report = classification_report(
+        y_test,
+        test_predictions,
+        output_dict=True,
+        zero_division=0,
+    )
+    with class_report_path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.DictWriter(
+            destination,
+            fieldnames=("class", "precision", "recall", "f1-score", "support"),
+        )
+        writer.writeheader()
+        for class_name, metrics in class_report.items():
+            if isinstance(metrics, dict):
+                writer.writerow({"class": class_name, **metrics})
+    test_labels = best_estimator.classes_
+    matrix_path = results_dir / "test_confusion_matrix.csv"
+    matrix = confusion_matrix(y_test, test_predictions, labels=test_labels)
+    with matrix_path.open("w", newline="", encoding="utf-8") as destination:
+        writer = csv.writer(destination)
+        writer.writerow(["actual/predicted", *test_labels])
+        for label, row in zip(test_labels, matrix):
+            writer.writerow([label, *row])
     _write_history_plot(
         best_estimator.history_,
         results_dir / "training_history_s60.png",
@@ -481,25 +626,25 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
     )
 
     evaluation_rows = []
+    s40_group_records = [
+        (sequence, label, group)
+        for sequence, label, group in _load_sequences_with_groups(
+            data_dir / "seqs_nonredundant_S40.fa",
+            _read_classifications(data_dir / "domain_classification.txt"),
+            identity_groups,
+        )
+        if label in selected_ids
+    ]
     for subset_name, subset_records in (
-        ("S60", s60_records),
-        (
-            "S40",
-            [
-                (sequence, label)
-                for sequence, label in _load_sequences(
-                    data_dir / "seqs_nonredundant_S40.fa",
-                    _read_classifications(data_dir / "domain_classification.txt"),
-                )
-                if label in selected_ids
-            ],
-        ),
+        ("S60", grouped_s60_records),
+        ("S40", s40_group_records),
     ):
         if not subset_records:
             evaluation_rows.append(
                 {
                     "subset": subset_name,
                     "samples": 0,
+                    "identity_groups": 0,
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
                     "cross_validation_macro_f1_mean": "",
@@ -508,26 +653,38 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 }
             )
             continue
-        subset_counts = Counter(label for _, label in subset_records)
-        if len(subset_counts) != 5 or min(subset_counts.values()) < args.cv:
+        subset_labels = [label for _, label, _ in subset_records]
+        subset_groups = np.asarray([group for _, _, group in subset_records])
+        subset_group_counts = {
+            label: len(
+                set(
+                    subset_groups[
+                        np.asarray(subset_labels) == label
+                    ]
+                )
+            )
+            for label in set(subset_labels)
+        }
+        if len(subset_group_counts) != 5 or min(subset_group_counts.values()) < args.cv:
             evaluation_rows.append(
                 {
                     "subset": subset_name,
                     "samples": len(subset_records),
+                    "identity_groups": len(set(subset_groups)),
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
                     "cross_validation_macro_f1_mean": "",
                     "cross_validation_macro_f1_std": "",
                     "status": (
-                        f"CV requires at least {args.cv} examples in each of "
-                        "the five selected superfamilies"
+                        f"Grouped CV requires at least {args.cv} distinct S35 "
+                        "groups in each selected superfamily"
                     ),
                 }
             )
             continue
         subset_x, subset_y, _ = _encode_sequences(
-            [sequence for sequence, _ in subset_records],
-            [label for _, label in subset_records],
+            [sequence for sequence, _, _ in subset_records],
+            subset_labels,
             sequence_length,
         )
         scores = cross_validate(
@@ -538,7 +695,9 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             ),
             subset_x,
             subset_y,
-            cv=StratifiedKFold(
+            groups=subset_groups,
+            params={"fit_groups": subset_groups},
+            cv=StratifiedGroupKFold(
                 n_splits=args.cv, shuffle=True, random_state=args.random_state
             ),
             scoring={"accuracy": "accuracy", "macro_f1": "f1_macro"},
@@ -549,6 +708,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             {
                 "subset": subset_name,
                 "samples": len(subset_records),
+                "identity_groups": len(set(subset_groups)),
                 "cross_validation_accuracy_mean": float(
                     np.mean(scores["test_accuracy"])
                 ),
@@ -561,7 +721,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "cross_validation_macro_f1_std": float(
                     np.std(scores["test_macro_f1"])
                 ),
-                "status": "Evaluated with S60-selected hyperparameters",
+                "status": "Grouped by S35; S60-selected hyperparameters",
             }
         )
 
@@ -585,21 +745,27 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
     print(f"\nBest parameters: {search.best_params_}")
     print(f"Early stopping: ran {epochs_ran} epochs; best epoch was {best_epoch}")
     print(
-        f"Validation accuracy: {validation_accuracy:.3f}; "
-        f"macro-F1: {validation_macro_f1:.3f}; "
+        f"Untouched test accuracy: {test_accuracy:.3f}; "
+        f"macro-F1: {test_macro_f1:.3f}; "
         f"majority-class baseline accuracy: {majority_baseline_accuracy:.3f}; "
-        f"validation loss: {loss:.3f}"
+        f"test loss: {loss:.3f}"
+    )
+    print(
+        f"Grouped split sizes: train={len(y_train)}, "
+        f"early-stop validation={len(y_validation)}, test={len(y_test)}"
     )
     print(
         f"Truncated sequences at {sequence_length} residues: "
         f"{truncated60}/{len(s60_records)}"
     )
     print(f"S60/S40 comparison: {comparison_path}")
-    print(f"Held-out validation metrics: {validation_metrics_path}")
+    print(f"Untouched test metrics: {test_metrics_path}")
+    print(f"Per-class test metrics: {class_report_path}")
+    print(f"Test confusion matrix: {matrix_path}")
     print(
         "Interpret the S60/S40 comparison cautiously: the same S60-selected "
-        "hyperparameters are used; sample counts differ, and random stratified "
-        "folds do not guarantee that homologous sequences stay in the same fold."
+        "hyperparameters are used; sample counts differ. Folds are grouped by "
+        "CATH S35 sequence family to reduce close-homologue leakage."
     )
 
 
@@ -625,6 +791,12 @@ def main():
     )
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--cv", type=int, default=3, help="Stratified CV folds.")
+    parser.add_argument(
+        "--test-fraction",
+        type=float,
+        default=0.2,
+        help="Approximate fraction of identity groups reserved for final testing.",
+    )
     parser.add_argument("--validation-fraction", type=float, default=0.2)
     parser.add_argument("--random-state", type=int, default=42)
     parser.add_argument(
@@ -639,6 +811,8 @@ def main():
         parser.error("--epochs must be positive")
     if args.cv < 2:
         parser.error("--cv must be at least 2")
+    if not 0 < args.test_fraction < 1:
+        parser.error("--test-fraction must be between 0 and 1")
     if not 0 < args.validation_fraction < 1:
         parser.error("--validation-fraction must be between 0 and 1")
 
