@@ -1,0 +1,3 @@
+subset,samples,cross_validation_accuracy_mean,cross_validation_accuracy_std,cross_validation_macro_f1_mean,cross_validation_macro_f1_std,status
+S60,3177,0.817752596789424,0.006721484577923353,0.80144367130855,0.0061098865048093195,Evaluated with S60-selected hyperparameters
+S40,2186,0.7666788515553948,0.028968389713690725,0.7550538233971654,0.02962677808196837,Evaluated with S60-selected hyperparameters

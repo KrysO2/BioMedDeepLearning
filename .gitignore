@@ -1,3 +1,12 @@
 __pycache__/
 .venv/
-results/
+data/visits/
+data/sequences.txt
+processed/dementia_visits_clean.csv
+results/cath_s60_top5.csv
+results/attribute_chi_square_p_values.png
+results/attribute_chi_square_results.csv
+results/attribute_chi_square_screening.png
+results/disease_progression.png
+results/task3_*.png
+results/top_three_attribute_regressions.png

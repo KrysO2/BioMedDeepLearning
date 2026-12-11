@@ -21,6 +21,7 @@ import numpy as np
 AMINO_ACIDS = "ACDEFGHIKLMNPQRSTVWYBXZJUO"
 TOKEN_TO_ID = {amino_acid: index + 2 for index, amino_acid in enumerate(AMINO_ACIDS)}
 VOCAB_SIZE = len(TOKEN_TO_ID) + 2
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_FILES = (
     "domain_classification.txt",
     "superfamily_names.txt",
@@ -53,20 +54,20 @@ def _extract_archive(archive_path: Path, destination: Path) -> None:
                 raise ValueError(f"Unsupported archive entry: {member.name}")
 
 
-def _resolve_data_dir(data_dir: Path, script_dir: Path) -> Path:
+def _resolve_data_dir(data_dir: Path, project_root: Path) -> Path:
     if all((data_dir / filename).is_file() for filename in REQUIRED_FILES):
         return data_dir
 
-    archive_path = script_dir / "cath.tar.xz"
+    archive_path = project_root / "data" / "cath.tar.xz"
     if not archive_path.is_file():
         missing = [name for name in REQUIRED_FILES if not (data_dir / name).is_file()]
         raise FileNotFoundError(
             f"Missing dataset files in {data_dir}: {', '.join(missing)}. "
-            "Extract cath.tar.xz beside this script or pass --data-dir."
+            "Place cath.tar.xz in data/ or pass --data-dir."
         )
 
-    _extract_archive(archive_path, script_dir)
-    extracted_dir = script_dir / "proteins"
+    _extract_archive(archive_path, project_root / "data")
+    extracted_dir = project_root / "data" / "proteins"
     missing = [name for name in REQUIRED_FILES if not (extracted_dir / name).is_file()]
     if missing:
         raise FileNotFoundError(
@@ -774,14 +775,20 @@ def main():
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "proteins",
+        default=PROJECT_ROOT / "data" / "proteins",
         help="Directory containing the extracted CATH protein files.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "results",
-        help="Directory for datasets, plots, and evaluation tables.",
+        default=PROJECT_ROOT / "results",
+        help="Directory for plots, metrics, and evaluation tables.",
+    )
+    parser.add_argument(
+        "--processed-dir",
+        type=Path,
+        default=PROJECT_ROOT / "processed",
+        help="Directory for generated datasets.",
     )
     parser.add_argument(
         "--max-length",
@@ -816,7 +823,7 @@ def main():
     if not 0 < args.validation_fraction < 1:
         parser.error("--validation-fraction must be between 0 and 1")
 
-    data_dir = _resolve_data_dir(args.data_dir, Path(__file__).resolve().parent)
+    data_dir = _resolve_data_dir(args.data_dir, PROJECT_ROOT)
     domain_to_superfamily = _read_classifications(
         data_dir / "domain_classification.txt"
     )
@@ -824,7 +831,7 @@ def main():
     s60_records = _load_sequences(data_dir / "seqs_S60.fa", domain_to_superfamily)
     display_names, selection = _select_top_superfamilies(s60_records, names)
 
-    dataset_path = args.output_dir / "cath_s60_top5.csv"
+    dataset_path = args.processed_dir / "cath_s60_top5.csv"
     _write_dataset(dataset_path, s60_records, display_names)
     print("Selected S60 superfamilies (members in S60):")
     for superfamily, count in selection:
@@ -839,3 +846,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+# Insted of kerasc use log-loss
+# Kerac is focusing too much on the largest classes
+# Don't use accuracy

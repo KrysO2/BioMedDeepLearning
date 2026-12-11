@@ -1,0 +1,2 @@
+samples,accuracy,macro_f1,majority_baseline_accuracy,loss,best_layer_type,best_units,best_learning_rate,best_dropout_rate,epochs_ran,best_epoch
+636,0.8207547068595886,0.8074576306226792,0.29279811097992914,0.5136988759040833,cnn,256,0.0015,0.5,25,20
