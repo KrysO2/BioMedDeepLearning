@@ -417,6 +417,8 @@ def _make_estimator_class():
                 "callbacks": [
                     tf.keras.callbacks.EarlyStopping(
                         monitor="val_loss",
+                        mode="min",
+                        min_delta=0.01,
                         patience=5,
                         restore_best_weights=True,
                     )
