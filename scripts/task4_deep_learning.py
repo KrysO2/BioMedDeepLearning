@@ -2,7 +2,7 @@
 """Predict CATH superfamilies from domain sequences.
 
 The default run prepares the top-five S60 dataset, tunes and evaluates a
-sequence model, and compares its results with the corresponding S40 subset.
+sequence model using class-balanced log-loss, and compares it with S40.
 Use --prepare-only to create the requested CSV without importing TensorFlow.
 """
 
@@ -233,20 +233,37 @@ def _encode_sequences(records, labels, max_length: int):
     return x, y, truncated
 
 
+def _balanced_sample_weights(labels):
+    labels = np.asarray(labels)
+    classes, counts = np.unique(labels, return_counts=True)
+    class_weights = {
+        label: len(labels) / (len(classes) * count)
+        for label, count in zip(classes, counts)
+    }
+    return np.asarray([class_weights[label] for label in labels], dtype=float)
+
+
+def _negative_macro_log_loss(estimator, x, labels):
+    from sklearn.metrics import log_loss
+
+    return -log_loss(
+        labels,
+        estimator.predict_proba(x),
+        labels=estimator.classes_,
+        sample_weight=_balanced_sample_weights(labels),
+    )
+
+
 def _write_history_plot(history, output_path: Path, title: str) -> None:
     import matplotlib.pyplot as plt
 
     epochs = range(1, len(history.history["loss"]) + 1)
-    figure, axes = plt.subplots(1, 2, figsize=(11, 4))
-    axes[0].plot(epochs, history.history["accuracy"], label="Training")
-    axes[0].plot(epochs, history.history["val_accuracy"], label="Validation")
-    axes[0].set(title="Accuracy", xlabel="Epoch", ylabel="Accuracy")
-    axes[1].plot(epochs, history.history["loss"], label="Training")
-    axes[1].plot(epochs, history.history["val_loss"], label="Validation")
-    axes[1].set(title="Loss", xlabel="Epoch", ylabel="Loss")
-    for axis in axes:
-        axis.legend()
-        axis.grid(True, alpha=0.25)
+    figure, axis = plt.subplots(figsize=(7, 4))
+    axis.plot(epochs, history.history["loss"], label="Training")
+    axis.plot(epochs, history.history["val_loss"], label="Validation")
+    axis.set(title="Class-balanced log-loss", xlabel="Epoch", ylabel="Log-loss")
+    axis.legend()
+    axis.grid(True, alpha=0.25)
     figure.suptitle(title)
     figure.tight_layout()
     figure.savefig(output_path, dpi=160)
@@ -336,7 +353,6 @@ def _make_estimator_class():
             model.compile(
                 optimizer=tf.keras.optimizers.Adam(learning_rate=self.learning_rate),
                 loss="sparse_categorical_crossentropy",
-                metrics=["accuracy"],
             )
             return model
 
@@ -369,11 +385,22 @@ def _make_estimator_class():
             else:
                 validation_x, validation_y = validation_data
                 validation_y = self.label_encoder_.transform(validation_y)
+            validation_weights = _balanced_sample_weights(validation_y)
+            unique_labels, label_counts = np.unique(fit_y, return_counts=True)
+            class_weights = {
+                int(label): len(fit_y) / (len(unique_labels) * count)
+                for label, count in zip(unique_labels, label_counts)
+            }
             fit_options = {
                 "epochs": self.epochs,
                 "batch_size": self.batch_size,
                 "verbose": 0,
-                "validation_data": (validation_x, validation_y),
+                "validation_data": (
+                    validation_x,
+                    validation_y,
+                    validation_weights,
+                ),
+                "class_weight": class_weights,
                 "callbacks": [
                     tf.keras.callbacks.EarlyStopping(
                         monitor="val_loss",
@@ -488,11 +515,15 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
     search = GridSearchCV(
         estimator,
         parameter_grid,
-        scoring={"accuracy": "accuracy", "macro_f1": "f1_macro"},
+        scoring={
+            "neg_macro_log_loss": _negative_macro_log_loss,
+            "macro_f1": "f1_macro",
+            "accuracy": "accuracy",
+        },
         cv=cv,
         n_jobs=1,
         return_train_score=True,
-        refit="accuracy",
+        refit="neg_macro_log_loss",
         error_score="raise",
     )
     search.fit(
@@ -512,6 +543,15 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "learning_rate": params["learning_rate"],
                 "dropout_rate": params["dropout_rate"],
                 "l2_strength": params["l2_strength"],
+                "mean_train_macro_log_loss": -search.cv_results_[
+                    "mean_train_neg_macro_log_loss"
+                ][index],
+                "mean_cv_macro_log_loss": -search.cv_results_[
+                    "mean_test_neg_macro_log_loss"
+                ][index],
+                "std_cv_macro_log_loss": search.cv_results_[
+                    "std_test_neg_macro_log_loss"
+                ][index],
                 "mean_train_accuracy": search.cv_results_[
                     "mean_train_accuracy"
                 ][index],
@@ -521,7 +561,7 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "std_cv_macro_f1": search.cv_results_["std_test_macro_f1"][index],
             }
         )
-    architecture_rows.sort(key=lambda row: row["mean_cv_accuracy"], reverse=True)
+    architecture_rows.sort(key=lambda row: row["mean_cv_macro_log_loss"])
     architecture_path = results_dir / "architecture_comparison.csv"
     with architecture_path.open("w", newline="", encoding="utf-8") as destination:
         writer = csv.DictWriter(destination, fieldnames=architecture_rows[0].keys())
@@ -538,18 +578,27 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         y_train,
         validation_data=(x_validation, y_validation),
     )
-    loss, test_accuracy = best_estimator.model_.evaluate(
-        x_test,
-        best_estimator.label_encoder_.transform(y_test),
-        verbose=0,
+    test_macro_log_loss = -_negative_macro_log_loss(best_estimator, x_test, y_test)
+    test_probabilities = best_estimator.predict_proba(x_test)
+    from sklearn.metrics import (
+        accuracy_score,
+        classification_report,
+        confusion_matrix,
+        f1_score,
+        log_loss,
     )
-    from sklearn.metrics import classification_report, confusion_matrix, f1_score
 
     test_predictions = best_estimator.predict(x_test)
+    test_accuracy = accuracy_score(y_test, test_predictions)
+    test_log_loss = log_loss(
+        y_test,
+        test_probabilities,
+        labels=best_estimator.classes_,
+    )
     test_macro_f1 = f1_score(
         y_test, test_predictions, average="macro"
     )
-    majority_baseline_accuracy = max(Counter(y_train).values()) / len(y_train)
+    uniform_baseline_macro_log_loss = float(np.log(len(best_estimator.classes_)))
     epochs_ran = len(best_estimator.history_.history["loss"])
     best_epoch = int(np.argmin(best_estimator.history_.history["val_loss"])) + 1
     test_metrics_path = results_dir / "test_metrics.csv"
@@ -560,10 +609,11 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             destination,
             fieldnames=(
                 "test_samples",
+                "test_log_loss",
+                "test_macro_log_loss",
                 "test_accuracy",
                 "test_macro_f1",
-                "majority_baseline_accuracy",
-                "test_loss",
+                "uniform_baseline_macro_log_loss",
                 "best_layer_type",
                 "best_units",
                 "best_learning_rate",
@@ -580,10 +630,11 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         writer.writerow(
             {
                 "test_samples": len(y_test),
+                "test_log_loss": test_log_loss,
+                "test_macro_log_loss": test_macro_log_loss,
                 "test_accuracy": test_accuracy,
                 "test_macro_f1": test_macro_f1,
-                "majority_baseline_accuracy": majority_baseline_accuracy,
-                "test_loss": loss,
+                "uniform_baseline_macro_log_loss": uniform_baseline_macro_log_loss,
                 "best_layer_type": search.best_params_["layer_type"],
                 "best_units": search.best_params_["units"],
                 "best_learning_rate": search.best_params_["learning_rate"],
@@ -646,6 +697,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                     "subset": subset_name,
                     "samples": 0,
                     "identity_groups": 0,
+                    "cross_validation_macro_log_loss_mean": "",
+                    "cross_validation_macro_log_loss_std": "",
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
                     "cross_validation_macro_f1_mean": "",
@@ -672,6 +725,8 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                     "subset": subset_name,
                     "samples": len(subset_records),
                     "identity_groups": len(set(subset_groups)),
+                    "cross_validation_macro_log_loss_mean": "",
+                    "cross_validation_macro_log_loss_std": "",
                     "cross_validation_accuracy_mean": "",
                     "cross_validation_accuracy_std": "",
                     "cross_validation_macro_f1_mean": "",
@@ -701,7 +756,11 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
             cv=StratifiedGroupKFold(
                 n_splits=args.cv, shuffle=True, random_state=args.random_state
             ),
-            scoring={"accuracy": "accuracy", "macro_f1": "f1_macro"},
+            scoring={
+                "neg_macro_log_loss": _negative_macro_log_loss,
+                "macro_f1": "f1_macro",
+                "accuracy": "accuracy",
+            },
             n_jobs=1,
             error_score="raise",
         )
@@ -710,6 +769,12 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
                 "subset": subset_name,
                 "samples": len(subset_records),
                 "identity_groups": len(set(subset_groups)),
+                "cross_validation_macro_log_loss_mean": float(
+                    -np.mean(scores["test_neg_macro_log_loss"])
+                ),
+                "cross_validation_macro_log_loss_std": float(
+                    np.std(scores["test_neg_macro_log_loss"])
+                ),
                 "cross_validation_accuracy_mean": float(
                     np.mean(scores["test_accuracy"])
                 ),
@@ -732,24 +797,27 @@ def _train_and_evaluate(args, data_dir: Path, results_dir: Path, records, s60_se
         writer.writeheader()
         writer.writerows(evaluation_rows)
 
-    print("\nGrid-search architecture comparison (selected by CV accuracy):")
+    print("\nGrid-search architecture comparison (selected by macro log-loss):")
     for row in architecture_rows:
         print(
             f"  {row['layer_type']:>5} | units={row['units']:>3} | "
             f"lr={row['learning_rate']:<7} | "
             f"dropout={row['dropout_rate']:.1f} | "
-            f"train acc={row['mean_train_accuracy']:.3f} | "
-            f"CV acc={row['mean_cv_accuracy']:.3f} | "
+            f"train macro log-loss={row['mean_train_macro_log_loss']:.3f} | "
+            f"CV macro log-loss={row['mean_cv_macro_log_loss']:.3f} | "
             f"CV macro-F1={row['mean_cv_macro_f1']:.3f} "
-            f"+/- {row['std_cv_macro_f1']:.3f}"
+            f"+/- {row['std_cv_macro_f1']:.3f} | "
+            f"CV accuracy (secondary)={row['mean_cv_accuracy']:.3f}"
         )
     print(f"\nBest parameters: {search.best_params_}")
     print(f"Early stopping: ran {epochs_ran} epochs; best epoch was {best_epoch}")
     print(
-        f"Untouched test accuracy: {test_accuracy:.3f}; "
+        f"Untouched test macro log-loss: {test_macro_log_loss:.3f}; "
+        f"unweighted log-loss: {test_log_loss:.3f}; "
         f"macro-F1: {test_macro_f1:.3f}; "
-        f"majority-class baseline accuracy: {majority_baseline_accuracy:.3f}; "
-        f"test loss: {loss:.3f}"
+        f"accuracy (secondary): {test_accuracy:.3f}; "
+        f"uniform baseline macro log-loss: "
+        f"{uniform_baseline_macro_log_loss:.3f}"
     )
     print(
         f"Grouped split sizes: train={len(y_train)}, "
@@ -846,7 +914,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-# Insted of kerasc use log-loss
-# Kerac is focusing too much on the largest classes
-# Don't use accuracy
