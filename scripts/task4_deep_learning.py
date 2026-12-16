@@ -258,12 +258,24 @@ def _write_history_plot(history, output_path: Path, title: str) -> None:
     import matplotlib.pyplot as plt
 
     epochs = range(1, len(history.history["loss"]) + 1)
-    figure, axis = plt.subplots(figsize=(7, 4))
-    axis.plot(epochs, history.history["loss"], label="Training")
-    axis.plot(epochs, history.history["val_loss"], label="Validation")
-    axis.set(title="Class-balanced log-loss", xlabel="Epoch", ylabel="Log-loss")
-    axis.legend()
-    axis.grid(True, alpha=0.25)
+    figure, axes = plt.subplots(1, 2, figsize=(11, 4))
+    axes[0].plot(epochs, history.history["accuracy"], label="Training")
+    axes[0].plot(epochs, history.history["val_accuracy"], label="Validation")
+    axes[0].set(
+        title="Accuracy (secondary)",
+        xlabel="Epoch",
+        ylabel="Accuracy",
+    )
+    axes[1].plot(epochs, history.history["loss"], label="Training")
+    axes[1].plot(epochs, history.history["val_loss"], label="Validation")
+    axes[1].set(
+        title="Class-balanced log-loss",
+        xlabel="Epoch",
+        ylabel="Log-loss",
+    )
+    for axis in axes:
+        axis.legend()
+        axis.grid(True, alpha=0.25)
     figure.suptitle(title)
     figure.tight_layout()
     figure.savefig(output_path, dpi=160)
@@ -353,6 +365,7 @@ def _make_estimator_class():
             model.compile(
                 optimizer=tf.keras.optimizers.Adam(learning_rate=self.learning_rate),
                 loss="sparse_categorical_crossentropy",
+                metrics=["accuracy"],
             )
             return model
 
